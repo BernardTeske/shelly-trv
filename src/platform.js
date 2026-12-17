@@ -1,73 +1,31 @@
 const ShellyTRVAccessory = require('./accessory');
 
+const PLUGIN_NAME = 'homebridge-shelly-trv';
+const PLATFORM_NAME = 'ShellyTRV';
+
 class ShellyTRVPlatform {
   constructor(log, config, api) {
     this.log = log;
     this.config = config || {};
     this.api = api;
-    this.accessories = [];
-    
-    // Request-Queue für serielle Abarbeitung von Requests
-    this.requestQueue = [];
-    this.processingQueue = false;
-    this.requestDelay = 500; // 500ms Verzögerung zwischen Requests
+    this.accessories = new Map();
+    this.accessoryInstances = new Map();
 
-    // Warte auf Homebridge initialisierung
+    // Warte auf Homebridge Initialisierung
     this.api.on('didFinishLaunching', () => {
       this.log('Shelly TRV Platform gestartet');
       this.loadAccessories();
     });
-  }
 
-  /**
-   * Fügt eine Request-Funktion zur Queue hinzu
-   * Requests werden nacheinander abgearbeitet, um Überlastung zu vermeiden
-   * @param {Function} requestFn - Async Funktion, die den Request ausführt
-   * @returns {Promise} - Promise, das mit dem Request-Ergebnis resolved wird
-   */
-  async queueRequest(requestFn) {
-    return new Promise((resolve, reject) => {
-      this.requestQueue.push({
-        fn: requestFn,
-        resolve,
-        reject
-      });
-      this.processQueue();
+    // Cleanup beim Beenden von Homebridge
+    this.api.on('shutdown', () => {
+      this.shutdown();
     });
-  }
-
-  /**
-   * Verarbeitet die Request-Queue nacheinander
-   */
-  async processQueue() {
-    if (this.processingQueue || this.requestQueue.length === 0) {
-      return;
-    }
-
-    this.processingQueue = true;
-
-    while (this.requestQueue.length > 0) {
-      const item = this.requestQueue.shift();
-      
-      try {
-        const result = await item.fn();
-        item.resolve(result);
-      } catch (error) {
-        item.reject(error);
-      }
-
-      // Verzögerung zwischen Requests (außer beim letzten)
-      if (this.requestQueue.length > 0) {
-        await new Promise(resolve => setTimeout(resolve, this.requestDelay));
-      }
-    }
-
-    this.processingQueue = false;
   }
 
   configureAccessory(accessory) {
     this.log('Konfiguriere Accessory:', accessory.displayName);
-    this.accessories.push(accessory);
+    this.accessories.set(accessory.UUID, accessory);
   }
 
   loadAccessories() {
@@ -75,14 +33,22 @@ class ShellyTRVPlatform {
 
     if (devices.length === 0) {
       this.log.warn('Keine Shelly TRV Geräte in der Konfiguration gefunden');
-      return;
     }
+
+    const configuredUuids = new Set();
 
     devices.forEach((deviceConfig, index) => {
       const uuid = this.api.hap.uuid.generate(deviceConfig.ip || `device-${index}`);
-      
+
+      // Mehrfach konfigurierte Geräte (gleiche IP/UUID) ignorieren
+      if (configuredUuids.has(uuid)) {
+        this.log.warn(`Doppelte Gerätekonfiguration für ${deviceConfig.name || deviceConfig.ip} ignoriert`);
+        return;
+      }
+      configuredUuids.add(uuid);
+
       // Prüfe ob Accessory bereits existiert
-      let accessory = this.accessories.find(acc => acc.UUID === uuid);
+      let accessory = this.accessories.get(uuid);
 
       if (!accessory) {
         // Erstelle neues Accessory
@@ -91,17 +57,47 @@ class ShellyTRVPlatform {
           deviceConfig.name || `Shelly TRV ${index + 1}`,
           uuid
         );
-        this.api.registerPlatformAccessories('homebridge-shelly-trv', 'ShellyTRV', [accessory]);
-        this.accessories.push(accessory);
+        this.api.registerPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+        this.accessories.set(uuid, accessory);
       } else {
         this.log('Accessory bereits vorhanden:', accessory.displayName);
       }
 
-      // Initialisiere Shelly TRV Service (mit Platform-Referenz für Request-Queue)
-      new ShellyTRVAccessory(this.log, accessory, deviceConfig, this.api, this);
+      // Falls bereits eine Instanz existiert, diese sauber beenden
+      const existingInstance = this.accessoryInstances.get(uuid);
+      if (existingInstance) {
+        existingInstance.shutdown();
+      }
+
+      // Initialisiere Shelly TRV Service (mit Platform-Referenz)
+      const instance = new ShellyTRVAccessory(this.log, accessory, deviceConfig, this.api, this);
+      this.accessoryInstances.set(uuid, instance);
     });
+
+    // Nicht mehr konfigurierte Accessories entfernen und Instanzen beenden
+    for (const [uuid, accessory] of this.accessories) {
+      if (configuredUuids.has(uuid)) {
+        continue;
+      }
+
+      const instance = this.accessoryInstances.get(uuid);
+      if (instance) {
+        instance.shutdown();
+        this.accessoryInstances.delete(uuid);
+      }
+
+      this.log('Entferne nicht mehr konfiguriertes Accessory:', accessory.displayName);
+      this.api.unregisterPlatformAccessories(PLUGIN_NAME, PLATFORM_NAME, [accessory]);
+      this.accessories.delete(uuid);
+    }
+  }
+
+  shutdown() {
+    for (const instance of this.accessoryInstances.values()) {
+      instance.shutdown();
+    }
+    this.accessoryInstances.clear();
   }
 }
 
 module.exports = ShellyTRVPlatform;
-

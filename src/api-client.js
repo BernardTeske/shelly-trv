@@ -1,19 +1,72 @@
 const axios = require('axios');
 
 class ShellyAPIClient {
-  constructor(log, ipAddress, platform, alternativeIpAddress = null) {
+  constructor(log, ipAddress, platform, alternativeIpAddress = null, httpClient = axios) {
     this.log = log;
     this.ipAddress = ipAddress;
     this.alternativeIpAddress = alternativeIpAddress;
     this.baseURL = `http://${ipAddress}`;
     this.alternativeBaseURL = alternativeIpAddress ? `http://${alternativeIpAddress}` : null;
     this.timeout = 5000; // 5 Sekunden Timeout
-    this.platform = platform; // Platform-Instanz für Request-Queue
-    
-    // Cache für Status-Abfragen
+    this.platform = platform;
+    this.httpClient = httpClient;
+
+    // Cache für Status-Abfragen (TTL liegt unter dem 30s-Polling-Intervall,
+    // damit Getter gecachte Daten nutzen und Polling trotzdem frisch abfragt)
     this.statusCache = null;
     this.statusCacheTimestamp = null;
-    this.statusCacheTTL = 60000; // 60 Sekunden Cache-TTL (reduziert Traffic)
+    this.statusCacheTTL = 25000; // 25 Sekunden
+
+    // Request-Queue pro Gerät: Requests an dasselbe Gerät werden seriell mit
+    // einer kurzen Pause abgearbeitet, verschiedene Geräte laufen parallel.
+    this.requestQueue = [];
+    this.processingQueue = false;
+    this.requestDelay = 500; // 500ms Verzögerung zwischen Requests
+  }
+
+  /**
+   * Fügt eine Request-Funktion zur gerätespezifischen Queue hinzu
+   * @param {Function} requestFn - Async Funktion, die den Request ausführt
+   * @returns {Promise} - Promise, das mit dem Request-Ergebnis resolved wird
+   */
+  queueRequest(requestFn) {
+    return new Promise((resolve, reject) => {
+      this.requestQueue.push({
+        fn: requestFn,
+        resolve,
+        reject
+      });
+      this.processQueue();
+    });
+  }
+
+  /**
+   * Verarbeitet die Request-Queue dieses Geräts nacheinander
+   */
+  async processQueue() {
+    if (this.processingQueue || this.requestQueue.length === 0) {
+      return;
+    }
+
+    this.processingQueue = true;
+
+    while (this.requestQueue.length > 0) {
+      const item = this.requestQueue.shift();
+
+      try {
+        const result = await item.fn();
+        item.resolve(result);
+      } catch (error) {
+        item.reject(error);
+      }
+
+      // Verzögerung zwischen Requests (außer beim letzten)
+      if (this.requestQueue.length > 0) {
+        await new Promise(resolve => setTimeout(resolve, this.requestDelay));
+      }
+    }
+
+    this.processingQueue = false;
   }
 
   /**
@@ -29,6 +82,103 @@ class ShellyAPIClient {
   }
 
   /**
+   * Führt einen GET-Request aus: erst Haupt-IP, bei Fehler alternative IP
+   * @param {string} path - Pfad inkl. Query, z.B. /status
+   * @returns {Promise<Object>} Axios-Response
+   */
+  async _getFromDevice(path) {
+    const targets = [
+      { baseURL: this.baseURL, ip: this.ipAddress }
+    ];
+    if (this.alternativeBaseURL) {
+      targets.push({ baseURL: this.alternativeBaseURL, ip: this.alternativeIpAddress });
+    }
+
+    let firstError = null;
+
+    for (let i = 0; i < targets.length; i++) {
+      const target = targets[i];
+      try {
+        return await this.httpClient.get(`${target.baseURL}${path}`, {
+          timeout: this.timeout
+        });
+      } catch (error) {
+        if (i === 0) {
+          firstError = error;
+        }
+        if (i < targets.length - 1) {
+          this.log.warn(`Haupt-IP ${this.ipAddress} nicht erreichbar, versuche alternative IP ${this.alternativeIpAddress}: ${error.message}`);
+        }
+      }
+    }
+
+    throw firstError;
+  }
+
+  /**
+   * Sendet einen schreibenden Request an beide IPs (falls konfiguriert).
+   * Erfolgreich, wenn mindestens eine IP antwortet; die Haupt-IP wird bevorzugt.
+   * @param {string} path - Pfad inkl. Query
+   * @returns {Promise<Object>} Axios-Response
+   */
+  async _writeToBothDevices(path) {
+    const requests = [
+      this.httpClient.get(`${this.baseURL}${path}`, {
+        timeout: this.timeout
+      })
+    ];
+
+    if (this.alternativeBaseURL) {
+      requests.push(
+        this.httpClient.get(`${this.alternativeBaseURL}${path}`, {
+          timeout: this.timeout
+        })
+      );
+    }
+
+    const results = await Promise.allSettled(requests);
+    const mainResult = results[0];
+    const alternativeResult = results[1];
+
+    if (mainResult.status === 'fulfilled') {
+      if (alternativeResult && alternativeResult.status === 'rejected') {
+        this.log.warn(`Fehler beim Setzen an alternativer IP ${this.alternativeIpAddress}: ${alternativeResult.reason.message}`);
+      }
+      return mainResult.value;
+    }
+
+    if (alternativeResult && alternativeResult.status === 'fulfilled') {
+      this.log.warn(`Haupt-IP ${this.ipAddress} fehlgeschlagen, verwende alternative IP ${this.alternativeIpAddress}: ${mainResult.reason.message}`);
+      return alternativeResult.value;
+    }
+
+    throw mainResult.reason;
+  }
+
+  /**
+   * Wandelt Request-Fehler in einheitliche Fehlermeldungen um und loggt sie
+   * @param {Error} error - Ursprünglicher Fehler
+   * @param {string} action - Beschreibung der Aktion für Logs
+   * @returns {Error}
+   */
+  _handleRequestError(error, action) {
+    const code = error && error.code;
+
+    if (code === 'ECONNABORTED' || code === 'ETIMEDOUT') {
+      this.log.error(`Timeout beim ${action} von ${this.ipAddress}`);
+      return new Error('Timeout: Gerät antwortet nicht');
+    }
+
+    if (['ENOTFOUND', 'ECONNREFUSED', 'EHOSTUNREACH', 'ENETUNREACH', 'ECONNRESET'].includes(code)) {
+      this.log.error(`Gerät nicht erreichbar: ${this.ipAddress}`);
+      return new Error('Gerät nicht erreichbar');
+    }
+
+    this.log.error(`Fehler beim ${action}: ${error.message}`);
+    return error instanceof Error ? error : new Error(String(error));
+  }
+
+  /**
    * Interne Methode zum Abrufen des Status (ohne Queue)
    * @param {boolean} forceRefresh - Erzwingt eine neue Abfrage, auch wenn Cache gültig ist
    * @returns {Promise<Object>} Status-Objekt
@@ -36,14 +186,11 @@ class ShellyAPIClient {
   async _getStatusInternal(forceRefresh = false) {
     // Prüfe Cache, wenn nicht erzwungen
     if (!forceRefresh && this.isCacheValid()) {
-      // Cache wird genutzt - kein Log um Traffic zu reduzieren
       return this.statusCache;
     }
 
-    const response = await axios.get(`${this.baseURL}/status`, {
-      timeout: this.timeout
-    });
-    
+    const response = await this._getFromDevice('/status');
+
     if (response.data) {
       // Aktualisiere Cache
       this.statusCache = response.data;
@@ -68,31 +215,16 @@ class ShellyAPIClient {
       return this.statusCache;
     }
 
-    // Wenn Platform vorhanden ist, nutze Request-Queue
-    if (this.platform) {
-      try {
-        return await this.platform.queueRequest(() => this._getStatusInternal(forceRefresh));
-      } catch (error) {
-        // Wenn Cache vorhanden ist und Request fehlschlägt, verwende Cache als Fallback
-        if (this.statusCache && this.isCacheValid()) {
-          this.log.warn(`Status-Request fehlgeschlagen, verwende Cache für ${this.ipAddress}: ${error.message}`);
-          return this.statusCache;
-        }
-        
-        if (error.code === 'ECONNABORTED') {
-          this.log.error(`Timeout beim Abrufen des Status von ${this.ipAddress}`);
-          throw new Error('Timeout: Gerät antwortet nicht');
-        } else if (error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED') {
-          this.log.error(`Gerät nicht erreichbar: ${this.ipAddress}`);
-          throw new Error('Gerät nicht erreichbar');
-        } else {
-          this.log.error(`Fehler beim Abrufen des Status: ${error.message}`);
-          throw error;
-        }
+    try {
+      return await this.queueRequest(() => this._getStatusInternal(forceRefresh));
+    } catch (error) {
+      // Wenn ein (auch abgelaufener) Cache vorhanden ist, verwende ihn als Fallback
+      if (this.statusCache) {
+        this.log.warn(`Status-Request fehlgeschlagen, verwende Cache für ${this.ipAddress}: ${error.message}`);
+        return this.statusCache;
       }
-    } else {
-      // Fallback: Direkt ohne Queue (für Kompatibilität)
-      return await this._getStatusInternal(forceRefresh);
+
+      throw this._handleRequestError(error, 'Abrufen des Status');
     }
   }
 
@@ -111,26 +243,39 @@ class ShellyAPIClient {
    */
   async getSettings() {
     try {
-      const response = await axios.get(`${this.baseURL}/settings`, {
-        timeout: this.timeout
+      return await this.queueRequest(async () => {
+        const response = await this._getFromDevice('/settings');
+
+        if (response.data) {
+          return response.data;
+        }
+        throw new Error('Keine Daten in der Antwort erhalten');
       });
-      
-      if (response.data) {
-        return response.data;
-      }
-      throw new Error('Keine Daten in der Antwort erhalten');
     } catch (error) {
-      if (error.code === 'ECONNABORTED') {
-        this.log.error(`Timeout beim Abrufen der Einstellungen von ${this.ipAddress}`);
-        throw new Error('Timeout: Gerät antwortet nicht');
-      } else if (error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED') {
-        this.log.error(`Gerät nicht erreichbar: ${this.ipAddress}`);
-        throw new Error('Gerät nicht erreichbar');
-      } else {
-        this.log.error(`Fehler beim Abrufen der Einstellungen: ${error.message}`);
-        throw error;
-      }
+      throw this._handleRequestError(error, 'Abrufen der Einstellungen');
     }
+  }
+
+  /**
+   * Interne Methode für Thermostat-Einstellungen (ohne Queue)
+   * @param {string} query - Query-String, z.B. target_t_enabled=1&target_t=21
+   * @param {string} successMessage - Log-Nachricht bei Erfolg
+   * @param {string} failureMessage - Fehler, falls keine Daten zurückkommen
+   * @returns {Promise<Object>}
+   */
+  async _setThermostatSettingsInternal(query, successMessage, failureMessage) {
+    const response = await this._writeToBothDevices(`/settings/thermostat/0?${query}`);
+
+    if (!response || !response.data) {
+      throw new Error(failureMessage);
+    }
+
+    this.log(successMessage);
+
+    // Cache invalidieren, da sich der Status geändert hat
+    this.invalidateCache();
+
+    return response.data;
   }
 
   /**
@@ -140,81 +285,55 @@ class ShellyAPIClient {
    * @returns {Promise<Object>}
    */
   async _setTargetTemperatureInternal(temperature) {
-    const url = `${this.baseURL}/settings/thermostat/0?target_t_enabled=1&target_t=${temperature}`;
-    
-    // Sende Request an Haupt-IP
-    const promises = [
-      axios.get(url, {
-        timeout: this.timeout
-      })
-    ];
-    
-    // Wenn alternative IP vorhanden ist, sende auch dort
-    if (this.alternativeBaseURL) {
-      const alternativeUrl = `${this.alternativeBaseURL}/settings/thermostat/0?target_t_enabled=1&target_t=${temperature}`;
-      promises.push(
-        axios.get(alternativeUrl, {
-          timeout: this.timeout
-        }).catch(error => {
-          // Logge Fehler bei alternativer IP, aber wirf keinen Fehler
-          this.log.warn(`Fehler beim Setzen der Temperatur an alternativer IP ${this.alternativeIpAddress}: ${error.message}`);
-          return null; // Ignoriere Fehler bei alternativer IP
-        })
-      );
-    }
-    
-    // Warte auf beide Requests (oder nur einen, wenn keine alternative IP)
-    const results = await Promise.all(promises);
-    
-    // Haupt-IP Response zurückgeben
-    const mainResponse = results[0];
-    if (!mainResponse || !mainResponse.data) {
-      throw new Error('Fehler beim Setzen der Temperatur am Hauptgerät');
-    }
-    
-    if (this.alternativeIpAddress) {
-      this.log(`Target Temperature erfolgreich gesetzt: ${temperature}°C (Haupt: ${this.ipAddress}, Alternativ: ${this.alternativeIpAddress})`);
-    } else {
-      this.log(`Target Temperature erfolgreich gesetzt: ${temperature}°C`);
-    }
-    
-    // Cache invalideren, da sich der Status geändert hat
-    this.invalidateCache();
-    
-    return mainResponse.data;
+    const successMessage = this.alternativeIpAddress
+      ? `Target Temperature erfolgreich gesetzt: ${temperature}°C (Haupt: ${this.ipAddress}, Alternativ: ${this.alternativeIpAddress})`
+      : `Target Temperature erfolgreich gesetzt: ${temperature}°C`;
+
+    return this._setThermostatSettingsInternal(
+      `target_t_enabled=1&target_t=${temperature}`,
+      successMessage,
+      'Fehler beim Setzen der Temperatur am Hauptgerät'
+    );
   }
 
   /**
    * Setzt die Zieltemperatur des Thermostats
    * @param {number} temperature - Temperatur in Grad Celsius (z.B. 20.5)
-   * @returns {Promise<void>}
+   * @returns {Promise<Object>}
    */
   async setTargetTemperature(temperature) {
     // Stelle sicher, dass Temperatur im gültigen Bereich ist (5-35°C)
     const clampedTemp = Math.max(5, Math.min(35, Math.round(temperature * 2) / 2)); // Runden auf 0.5
-    
-    // Wenn Platform vorhanden ist, nutze Request-Queue
-    if (this.platform) {
-      try {
-        return await this.platform.queueRequest(() => this._setTargetTemperatureInternal(clampedTemp));
-      } catch (error) {
-        if (error.code === 'ECONNABORTED') {
-          this.log.error(`Timeout beim Setzen der Target Temperature von ${this.ipAddress}`);
-          throw new Error('Timeout: Gerät antwortet nicht');
-        } else if (error.code === 'ENOTFOUND' || error.code === 'ECONNREFUSED') {
-          this.log.error(`Gerät nicht erreichbar: ${this.ipAddress}`);
-          throw new Error('Gerät nicht erreichbar');
-        } else {
-          this.log.error(`Fehler beim Setzen der Target Temperature: ${error.message}`);
-          throw error;
-        }
-      }
-    } else {
-      // Fallback: Direkt ohne Queue
-      return await this._setTargetTemperatureInternal(clampedTemp);
+
+    try {
+      return await this.queueRequest(() => this._setTargetTemperatureInternal(clampedTemp));
+    } catch (error) {
+      throw this._handleRequestError(error, 'Setzen der Target Temperature');
+    }
+  }
+
+  /**
+   * Aktiviert oder deaktiviert die Zieltemperatursteuerung, ohne die
+   * Solltemperatur zu verändern (target_t_enabled=0/1)
+   * @param {boolean} enabled
+   * @returns {Promise<Object>}
+   */
+  async setTargetTemperatureEnabled(enabled) {
+    const action = 'Setzen des Thermostat-Status';
+    const message = enabled
+      ? `Thermostat aktiviert für ${this.ipAddress}`
+      : `Thermostat deaktiviert für ${this.ipAddress}`;
+
+    try {
+      return await this.queueRequest(() => this._setThermostatSettingsInternal(
+        `target_t_enabled=${enabled ? 1 : 0}`,
+        message,
+        'Fehler beim Setzen des Thermostat-Status'
+      ));
+    } catch (error) {
+      throw this._handleRequestError(error, action);
     }
   }
 }
 
 module.exports = ShellyAPIClient;
-
