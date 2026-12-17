@@ -1,3 +1,6 @@
+# Packed release artifacts
+*.tgz
+
 # Dependency directories
 node_modules/
 

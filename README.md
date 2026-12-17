@@ -19,8 +19,8 @@ Dieses Plugin ermöglicht die Steuerung von Shelly TRV Gen1 Heizkörperthermosta
 
 ## Voraussetzungen
 
-- Node.js >= 10.17.0
-- Homebridge >= 1.0.0
+- Node.js ^22.12.0, ^24 oder ^26
+- Homebridge >= 2.0.0
 - Shelly TRV Gen1 Geräte im lokalen Netzwerk
 - Die IP-Adressen der Shelly TRV Geräte müssen bekannt sein
 
