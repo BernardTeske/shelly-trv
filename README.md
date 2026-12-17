@@ -12,10 +12,10 @@ Dieses Plugin ermöglicht die Steuerung von Shelly TRV Gen1 Heizkörperthermosta
 - **Aktuelle Temperatur anzeigen**: Sehen Sie die aktuelle Raumtemperatur in der Home-App
 - **Ventil-Position/Status**: Der Heizstatus wird basierend auf der Ventilposition angezeigt
 - **Mehrere Geräte**: Unterstützung für mehrere Shelly TRV Ventile
-- **Automatische Aktualisierung**: Status wird regelmäßig automatisch aktualisiert
-- **Alternative IP-Adresse**: Unterstützung für alternative IP-Adressen (z.B. bei Dual-Network-Setups)
-- **Intelligenter Cache**: Reduziert Netzwerk-Traffic durch Caching
-- **Request-Queue**: Verhindert Überlastung durch serielle Request-Abarbeitung
+- **Automatische Aktualisierung**: Status wird alle 30 Sekunden automatisch aktualisiert
+- **Alternative IP-Adresse**: Unterstützung für alternative IP-Adressen inkl. Failover (z.B. bei Dual-Network-Setups)
+- **Intelligenter Cache**: Reduziert Netzwerk-Traffic durch Caching mit Fallback auf zuletzt bekannte Daten
+- **Request-Queue pro Gerät**: Serielle Request-Abarbeitung mit kurzer Pause pro Ventil, verschiedene Geräte werden parallel abgefragt
 
 ## Voraussetzungen
 
@@ -67,7 +67,7 @@ Eine Liste von Shelly TRV Geräten mit folgenden Eigenschaften:
 
 - **name**: Der Name, der in Apple Home angezeigt wird
 - **ip**: Die IP-Adresse des Shelly TRV Geräts im lokalen Netzwerk (IPv4)
-- **alternativeIp** (optional): Alternative IP-Adresse für das Gerät. Wenn konfiguriert, werden Temperaturänderungen an beide IP-Adressen gesendet. Nützlich bei Dual-Network-Setups oder wenn das Gerät über mehrere Netzwerke erreichbar ist.
+- **alternativeIp** (optional): Alternative IP-Adresse für das Gerät. Wenn konfiguriert, werden Temperaturänderungen an beide IP-Adressen gesendet und Leseabfragen weichen bei Fehlern auf die alternative IP aus. Nützlich bei Dual-Network-Setups oder wenn das Gerät über mehrere Netzwerke erreichbar ist.
 
 ### Beispiel-Konfiguration
 
@@ -95,7 +95,7 @@ Eine Liste von Shelly TRV Geräten mit folgenden Eigenschaften:
 
 ### Alternative IP-Adresse
 
-Wenn ein Gerät über mehrere Netzwerke erreichbar ist (z.B. WLAN und LAN), können Sie eine alternative IP-Adresse konfigurieren. Beim Setzen der Temperatur werden dann beide IP-Adressen angesprochen:
+Wenn ein Gerät über mehrere Netzwerke erreichbar ist (z.B. WLAN und LAN), können Sie eine alternative IP-Adresse konfigurieren:
 
 ```json
 {
@@ -105,11 +105,11 @@ Wenn ein Gerät über mehrere Netzwerke erreichbar ist (z.B. WLAN und LAN), kön
 }
 ```
 
-**Hinweis**: 
+**Hinweis**:
 - Die alternative IP ist optional
-- Status-Abfragen erfolgen nur über die Haupt-IP (`ip`)
-- Temperaturänderungen werden an beide IPs gesendet
-- Fehler bei der alternativen IP werden geloggt, führen aber nicht zum Abbruch
+- Status- und Einstellungsabfragen versuchen zuerst die Haupt-IP (`ip`) und weichen bei Fehlern auf die alternative IP aus
+- Temperaturänderungen werden an beide IPs gesendet; es genügt, wenn mindestens eine IP erfolgreich antwortet
+- Fehler einer IP werden geloggt, führen aber nicht zum Abbruch, solange die andere IP erreichbar ist
 
 ## Funktionen
 
@@ -120,19 +120,18 @@ Jedes Shelly TRV Gerät wird als Thermostat in Apple Home dargestellt mit folgen
 - **Solltemperatur**: Temperatur zwischen 5°C und 35°C einstellen (Schritte: 0.5°C)
 - **Aktuelle Temperatur**: Anzeige der gemessenen Raumtemperatur
 - **Heizstatus**: Anzeige ob das Ventil geöffnet ist (Heizung an) oder geschlossen (Heizung aus)
-- **Ein/Aus**: Möglichkeit das Ventil komplett zu schließen oder zu öffnen
+- **Ein/Aus**: Deaktiviert die Temperatursteuerung über `target_t_enabled=0`, ohne die eingestellte Solltemperatur zu verlieren; beim Einschalten wird die letzte Solltemperatur wiederhergestellt
 
 ### API-Endpunkte
 
 Das Plugin nutzt folgende Shelly TRV Gen1 API-Endpunkte:
 
-- `GET http://<IP>/status` - Status abrufen (Temperatur, Ventilposition)
+- `GET http://<IP>/status` - Status abrufen (Temperatur, Sollwert, Ventilposition)
 - `GET http://<IP>/settings` - Einstellungen abrufen
-- `POST http://<IP>/settings?target_pos=<value>` - Zielposition setzen (0-100%)
+- `GET http://<IP>/settings/thermostat/0?target_t_enabled=1&target_t=<°C>` - Solltemperatur setzen
+- `GET http://<IP>/settings/thermostat/0?target_t_enabled=0` - Temperatursteuerung deaktivieren
 
-Die Zielposition (target_pos) wird automatisch in eine Temperatur umgewandelt:
-- 0% = 5°C (Ventil geschlossen)
-- 100% = 35°C (Ventil vollständig geöffnet)
+Für sehr alte API-Strukturen existiert noch ein Fallback, der `target_pos` (0–100%) auf 5–35°C umrechnet.
 
 ## Troubleshooting
 
@@ -161,6 +160,9 @@ homebridge -D
 ```bash
 # Abhängigkeiten installieren
 npm install
+
+# Tests ausführen
+npm test
 
 # Plugin lokal testen
 npm link

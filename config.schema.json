@@ -36,7 +36,7 @@
               "type": "string",
               "required": false,
               "format": "ipv4",
-              "description": "Optionale alternative IP-Adresse desselben Geräts (z.B. bei Dual-Network-Setups). Temperaturänderungen werden an beide IPs gesendet."
+              "description": "Optionale alternative IP-Adresse desselben Geräts (z.B. bei Dual-Network-Setups). Temperaturänderungen werden an beide IPs gesendet; Leseabfragen nutzen die alternative IP als Fallback."
             }
           }
         },
